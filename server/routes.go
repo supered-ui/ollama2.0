@@ -3427,6 +3427,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
+			Grammar:         prepareChatToolGrammar(m, builtinParser, processedTools, req, prompt),
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return
