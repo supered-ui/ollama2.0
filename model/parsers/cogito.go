@@ -26,6 +26,8 @@ const (
 	cogitoToolCallBeginTag    = "<｜tool▁call▁begin｜>"
 	cogitoToolCallEndTag      = "<｜tool▁call▁end｜>"
 	cogitoToolSepTag          = "<｜tool▁sep｜>"
+	cogitoToolJSONFence       = "\n```json\n"
+	cogitoToolJSONEnd         = "```"
 	cogitoToolOutputBeginTag  = "<｜tool▁output▁begin｜>"
 	cogitoToolOutputEndTag    = "<｜tool▁output▁end｜>"
 	cogitoToolOutputsBeginTag = "<｜tool▁outputs▁begin｜>"
@@ -36,6 +38,7 @@ type CogitoParser struct {
 	state     CogitoParserState
 	buffer    strings.Builder
 	callIndex int
+	toolFrame deepSeekToolFrame
 }
 
 func (p *CogitoParser) HasToolSupport() bool {
@@ -96,6 +99,7 @@ func (p *CogitoParser) setInitialState(lastMessage *api.Message, tools []api.Too
 
 func (p *CogitoParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.callIndex = 0
+	p.toolFrame = deepSeekToolFrame{}
 	p.setInitialState(lastMessage, tools, thinkValue)
 	return tools
 }
@@ -122,7 +126,7 @@ func (cogitoEventToolCall) isCogitoEvent()        {}
 
 func (p *CogitoParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
-	events := p.parseEvents()
+	events := p.parseEvents(done)
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -146,13 +150,13 @@ func (p *CogitoParser) Add(s string, done bool) (content string, thinking string
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
 }
 
-func (p *CogitoParser) parseEvents() []cogitoEvent {
+func (p *CogitoParser) parseEvents(done bool) []cogitoEvent {
 	var all []cogitoEvent
 
 	keepLooping := true
 	for keepLooping {
 		var events []cogitoEvent
-		events, keepLooping = p.eat()
+		events, keepLooping = p.eat(done)
 		if len(events) > 0 {
 			all = append(all, events...)
 		}
@@ -161,7 +165,7 @@ func (p *CogitoParser) parseEvents() []cogitoEvent {
 	return all
 }
 
-func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
+func (p *CogitoParser) eat(done bool) ([]cogitoEvent, bool) {
 	var events []cogitoEvent
 	bufStr := p.buffer.String()
 	if bufStr == "" {
@@ -249,32 +253,30 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 			return events, false
 		}
 	case CogitoCollectingToolCalls:
-		if idx := strings.Index(bufStr, cogitoToolCallBeginTag); idx != -1 {
-			startIdx := idx + len(cogitoToolCallBeginTag)
-			if endIdx := strings.Index(bufStr[startIdx:], cogitoToolCallEndTag); endIdx != -1 {
-				toolCallContent := bufStr[startIdx : startIdx+endIdx]
-
-				if toolCall, err := p.parseToolCallContent(toolCallContent); err == nil {
-					remaining := bufStr[startIdx+endIdx+len(cogitoToolCallEndTag):]
-					remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
-
-					p.buffer.Reset()
-					p.buffer.WriteString(remaining)
-
-					events = append(events, cogitoEventToolCall{toolCall: toolCall})
-					return events, true
-				} else {
-					slog.Warn("cogito tool call parsing failed", "error", err)
-				}
+		start, end, listEnd := p.toolFrame.find(bufStr, cogitoToolCallBeginTag, cogitoToolJSONFence, cogitoToolCallEndTag, cogitoToolCallsEndTag)
+		if end >= 0 && (listEnd < 0 || end < listEnd) {
+			if toolCall, err := p.parseToolCallContent(bufStr[start:end]); err == nil {
+				remaining := strings.TrimLeftFunc(bufStr[end+len(cogitoToolCallEndTag):], unicode.IsSpace)
+				p.buffer.Reset()
+				p.buffer.WriteString(remaining)
+				p.toolFrame = deepSeekToolFrame{}
+				events = append(events, cogitoEventToolCall{toolCall: toolCall})
+				return events, true
+			} else {
+				slog.Warn("cogito tool call parsing failed", "error", err)
 			}
 		}
 
-		if idx := strings.Index(bufStr, cogitoToolCallsEndTag); idx != -1 {
-			remaining := bufStr[idx+len(cogitoToolCallsEndTag):]
+		if done && listEnd < 0 {
+			listEnd = deepSeekMalformedListEnd(bufStr, cogitoToolJSONFence, cogitoToolJSONEnd, cogitoToolCallEndTag, cogitoToolCallsEndTag)
+		}
+		if listEnd >= 0 {
+			remaining := bufStr[listEnd+len(cogitoToolCallsEndTag):]
 			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
+			p.toolFrame = deepSeekToolFrame{}
 			p.state = CogitoCollectingContent
 
 			return events, true
@@ -321,14 +323,14 @@ func (p *CogitoParser) parseToolCallContent(content string) (api.ToolCall, error
 	}
 	nameAndArgs := parts[1]
 
-	jsonStart := strings.Index(nameAndArgs, "\n```json\n")
+	jsonStart := strings.Index(nameAndArgs, cogitoToolJSONFence)
 	if jsonStart == -1 {
 		return api.ToolCall{}, errors.New("invalid format")
 	}
 	toolName := strings.TrimSpace(nameAndArgs[:jsonStart])
-	jsonContent := nameAndArgs[jsonStart+len("\n```json\n"):]
+	jsonContent := nameAndArgs[jsonStart+len(cogitoToolJSONFence):]
 
-	jsonEnd := strings.Index(jsonContent, "\n```")
+	jsonEnd := strings.Index(jsonContent, "\n"+cogitoToolJSONEnd)
 	if jsonEnd == -1 {
 		return api.ToolCall{}, errors.New("invalid format")
 	}
