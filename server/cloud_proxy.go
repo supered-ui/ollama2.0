@@ -275,11 +275,37 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			"request_context_err", ctxErr,
 			"error", err,
 		)
-		if transformChat && ctxErr == nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read cloud response: " + err.Error()})
+		if ctxErr != nil {
+			return
+		}
+		message := "failed to read cloud response: " + err.Error()
+		switch {
+		case transformChat:
+			c.JSON(http.StatusBadGateway, gin.H{"error": message})
+		case !c.Writer.Written():
+			// The upstream representation headers were already copied.
+			c.Writer.Header().Del("Content-Encoding")
+			c.Header("Content-Type", "application/json")
+			c.JSON(http.StatusBadGateway, gin.H{"error": message})
+		default:
+			abortCloudProxyResponse(c)
 		}
 		return
 	}
+}
+
+func abortCloudProxyResponse(c *gin.Context) {
+	c.Writer.Flush()
+	w := http.ResponseWriter(c.Writer)
+	if u, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
+		w = u.Unwrap()
+	}
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		slog.Warn("failed to abort cloud proxy response", "path", c.Request.URL.Path, "error", err)
+		return
+	}
+	conn.Close()
 }
 
 func replaceJSONModelField(body []byte, model string) ([]byte, error) {
