@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/logutil"
@@ -29,6 +30,7 @@ type Olmo3Parser struct {
 	state     olmo3ParserState
 	buffer    strings.Builder
 	callIndex int
+	toolClose pythonToolDelimiter
 }
 
 func (p *Olmo3Parser) HasToolSupport() bool {
@@ -53,6 +55,7 @@ func (p *Olmo3Parser) PreservedTokens() []string {
 func (p *Olmo3Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.state = olmo3StateContent
 	p.callIndex = 0
+	p.toolClose = pythonToolDelimiter{}
 	return tools
 }
 
@@ -142,6 +145,8 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = olmo3StateToolCalls
+			var arguments olmo3ArgumentContext
+			p.toolClose = pythonToolDelimiter{startsQuote: arguments.startsQuote}
 
 			if len(content) > 0 {
 				events = append(events, olmo3ParserEventContent{content: content})
@@ -167,11 +172,9 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 		}
 
 	case olmo3StateToolCalls:
-		if strings.Contains(bufStr, olmo3FuncCallsCloseTag) {
-			// Found </function_calls> tag
-			split := strings.SplitN(bufStr, olmo3FuncCallsCloseTag, 2)
-			toolCallsStr := split[0]
-			remaining := split[1]
+		if idx := p.toolClose.find(bufStr, olmo3FuncCallsCloseTag); idx >= 0 {
+			toolCallsStr := bufStr[:idx]
+			remaining := bufStr[idx+len(olmo3FuncCallsCloseTag):]
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -185,11 +188,7 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 				events = append(events, olmo3ParserEventToolCalls{calls: calls})
 			}
 			return events, true
-		} else if overlapLen := overlap(bufStr, olmo3FuncCallsCloseTag); overlapLen > 0 {
-			// Partial </function_calls> tag - wait for more
-			return events, false
 		}
-		// Still collecting tool calls, wait for close tag
 		return events, false
 
 	case olmo3StateToolCallsDone:
@@ -203,6 +202,95 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 	}
 
 	return events, false
+}
+
+// OLMo3 also permits bare string values. A quote starts a quoted string at
+// the beginning of a value or collection element, but can be part of bare text.
+type olmo3ArgumentContext struct {
+	inCall      bool
+	assigned    bool
+	valueStart  bool
+	bareQuote   rune
+	bareEscaped bool
+	containers  []olmo3Container
+}
+
+type olmo3Container struct {
+	close    rune
+	values   bool
+	hasColon bool
+}
+
+func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
+	if r == '\n' {
+		// The decoder parses one call per line.
+		*c = olmo3ArgumentContext{containers: c.containers[:0]}
+		return false
+	}
+	if c.bareQuote != 0 {
+		switch {
+		case c.bareEscaped:
+			c.bareEscaped = false
+		case r == '\\':
+			c.bareEscaped = true
+		case r == c.bareQuote:
+			c.bareQuote = 0
+		}
+		return false
+	}
+	if unicode.IsSpace(r) {
+		return false
+	}
+	if !c.inCall {
+		c.inCall = r == '('
+		return false
+	}
+	valueStart := c.valueStart
+	c.valueStart = false
+	if r == '\'' || r == '"' {
+		if !valueStart {
+			// Follow the decoder's quote state for nesting and separators
+			// in bare text without hiding the frame's closing marker.
+			c.bareQuote = r
+		}
+		return valueStart
+	}
+	depth := len(c.containers)
+	if depth == 0 {
+		switch r {
+		case '=':
+			c.valueStart = !c.assigned
+			c.assigned = true
+		case ',':
+			c.assigned = false
+		}
+	} else {
+		current := &c.containers[depth-1]
+		switch {
+		case r == current.close:
+			c.containers = c.containers[:depth-1]
+		case r == ',' && current.values:
+			c.valueStart, current.hasColon = true, false
+		case r == ':' && current.values && current.close == '}' && !current.hasColon:
+			c.valueStart, current.hasColon = true, true
+		}
+	}
+	var close rune
+	switch r {
+	case '(':
+		close = ')'
+	case '[':
+		close = ']'
+	case '{':
+		close = '}'
+	}
+	if close != 0 {
+		// The argument decoder counts nesting in bare expressions too.
+		// Only containers that start a value can introduce quoted elements.
+		c.containers = append(c.containers, olmo3Container{close: close, values: valueStart})
+		c.valueStart = valueStart
+	}
+	return false
 }
 
 // parseOlmo3FunctionCalls parses function calls in Python-esque format:
