@@ -24,6 +24,9 @@ the surrounding code:
 - no new helper that duplicates an existing one; extend the existing surface instead
 - no test-only abstraction layers
 
+Before flagging a syntax issue, check the surrounding code and configuration
+for the applicable version or dialect.
+
 For changes to the native build (`cmake/`, `mlx/`, `llama/`, and the pinned
 `*_VERSION` files), review how the versions and patches are wired. Do not
 review the upstream code itself.
