@@ -318,6 +318,8 @@ func parserNameForConfig(modelDir string, cfg sourceModelConfig, chatTemplate st
 func parserNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 	s = strings.ToLower(s)
 	switch {
+	case s == "glmmoedsaforcausallm", s == "glm_moe_dsa", s == "glm5nextforconditionalgeneration", s == "glm5_next":
+		return "glm-5.3", nil
 	case s == "deepseekv41forcausallm" || s == "deepseek_v41":
 		return "deepseek-v41", nil
 	case s == "ricursiveforcausallm" || s == "ricursive":
@@ -364,6 +366,10 @@ func rendererNameForConfig(modelDir string, cfg sourceModelConfig, chatTemplate 
 func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 	s = strings.ToLower(s)
 	switch {
+	case s == "glmmoedsaforcausallm", s == "glm_moe_dsa":
+		return "glm-5.3", nil
+	case s == "glm5nextforconditionalgeneration", s == "glm5_next":
+		return "glm-5.3-flash", nil
 	case s == "deepseekv41forcausallm" || s == "deepseek_v41":
 		return "deepseek-v41", nil
 	case s == "ricursiveforcausallm" || s == "ricursive":
